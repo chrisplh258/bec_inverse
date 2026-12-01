@@ -1,0 +1,12 @@
+name: gpe-inversion
+channels:
+  - conda-forge
+dependencies:
+  - python=3.14
+  - fenics-dolfinx=0.11
+  - petsc=*=real_*   # real (not complex) PETSc, with MUMPS
+  - petsc4py
+  - mpich
+  - mpi4py
+  - numpy
+  - matplotlib-base
