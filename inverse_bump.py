@@ -5,6 +5,8 @@ In the baseline and the width, noise and prior studies the true amplitude is A =
 mu_0 the chemical potential of the unperturbed GP ground state. The interaction-strength study
 keeps A = 0.3 and one prior for every g. The synthetic data come from the GP model on a mesh
 four times finer than the inversion mesh, so the inversion does not commit an inverse crime.
+The interval [-L, L] stands in for the real line. The run stops with an error if the true condensate
+does not fit in it, and Gauss–Newton steps and MCMC proposals whose condensate does not fit are rejected.
 
 For every case the script fits both models to NUM_REALISATIONS noise realisations (MAP and
 Laplace), samples both posteriors with MCMC for the baseline only, and saves the numbers to
@@ -32,12 +34,12 @@ from mpi4py import MPI
 from petsc4py import PETSc
 
 from diagnostics import effective_sample_size, gelman_rubin
-from forward import boundary_conditions, make_space, observe_density, solve_gpe
+from forward import CondensateTooLarge, boundary_conditions, check_fits_domain, make_space, observe_density, solve_gpe
 
 
 ##########################################################   Experiment parameters  #########################################################
 
-L = 15.0
+L = 15.0 # domain
 PARAMETERS = ("A", "x0", "w")
 
 # The data mesh is four times finer than the inversion mesh, which avoids the inverse crime.
@@ -172,7 +174,8 @@ def generate_data(case, comm=MPI.COMM_WORLD):
 
     The returned density rho_true and chemical potential mu_true are those of the true trap.
     response_max and response_rms measure how much the bump changes the noise-free readings,
-    in noise standard deviations.
+    in noise standard deviations. The solves raise CondensateTooLarge if a condensate does not fit
+    in the domain.
     """
     V_fine = make_space(-L, L, h=H_DATA, comm=comm)
     _, rho0, mu0 = solve_gpe(V_fine, lambda x: 0.5 * x[0]**2, g=case.g, tol=1e-13)
@@ -321,7 +324,10 @@ def tf_chemical_potential(potential, comm, g):
 
 
 def tf_ground_state(V, case, theta):
-    """Return the nodal TF density max(mu - V, 0) / g with unit mass and its chemical potential mu."""
+    """Return the nodal TF density max(mu - V, 0) / g with unit mass and its chemical potential mu.
+
+    Raise CondensateTooLarge if the TF cloud does not fit in the domain.
+    """
     num_owned = V.dofmap.index_map.size_local
     potential = bump_trap(V.tabulate_dof_coordinates().T, theta)
     mu = tf_chemical_potential(potential[:num_owned], V.mesh.comm, case.g)
@@ -329,6 +335,7 @@ def tf_ground_state(V, case, theta):
     # The cloud may split in two when the bump rises above mu, so no single interval is assumed.
     rho = fem.Function(V)
     rho.x.array[:] = np.maximum(mu - potential, 0.0) / case.g
+    check_fits_domain(rho)
     return rho, mu
 
 
@@ -371,6 +378,18 @@ class Problem:
         residual = (prediction - self.y) / self.sigma_e
         return 0.5 * (residual @ residual) + 0.5 * np.sum(((theta - self.prior_mean) / self.prior_std)**2)
 
+    def trial_objective(self, predict, theta):
+        """Return the objective at a trial theta, or inf when theta is inadmissible.
+
+        theta is inadmissible when A or w is not positive, or when its condensate does not fit in the domain.
+        """
+        if not feasible(theta):
+            return np.inf
+        try:
+            return self.objective(theta, predict(theta)[0])
+        except CondensateTooLarge:
+            return np.inf
+
     def gradient(self, theta, prediction, jacobian):
         return jacobian.T @ (prediction - self.y) / self.sigma_e**2 + (theta - self.prior_mean) / self.prior_std**2
 
@@ -386,8 +405,8 @@ def gauss_newton(predict, problem, max_iter=GN_MAX_ITER):
     Each iteration solves H step = -gradient. Convergence is tested on the full, undamped step:
     the status is "converged" when sqrt(step^T H step) <= GN_TOL, i.e. the step is below GN_TOL
     posterior standard deviations. Otherwise alpha is halved from 1 until theta + alpha step is
-    admissible and lowers the objective. If no alpha down to 2^-GN_MAX_HALVINGS does, the status
-    is "line search failed", not converged.
+    admissible (A > 0, w > 0 and a condensate that fits in the domain) and lowers the objective.
+    If no alpha down to 2^-GN_MAX_HALVINGS does, the status is "line search failed", not converged.
 
     Return the last iterate with the prediction and Jacobian there, the objective, the number of
     accepted steps, the status and the history: per iteration the objective, the curvature-weighted
@@ -406,7 +425,7 @@ def gauss_newton(predict, problem, max_iter=GN_MAX_ITER):
         if step_norm > GN_TOL:
             for damping in 0.5**np.arange(GN_MAX_HALVINGS + 1):
                 trial = theta + damping * step
-                if feasible(trial) and problem.objective(trial, predict(trial)[0]) < cost:
+                if problem.trial_objective(predict, trial) < cost:
                     alpha = damping
                     break
         history.append((cost, step_norm, alpha))
@@ -461,6 +480,9 @@ def reconstruct(predict, problem, theta_true):
 def random_walk_metropolis(objective, theta_start, proposal_cov, num_samples, seed, num_adapt=0):
     """Sample the truncated posterior with Gaussian proposals, including repeated states.
 
+    Proposals outside the admissible set, or with an infinite objective because their condensate
+    does not fit in the domain, are always rejected.
+
     The first num_adapt steps tune the proposal and are discarded. Their first half scales the
     given proposal towards TARGET_ACCEPTANCE with a Robbins–Monro update. The second half replaces
     its shape by 2.38^2 / d times the covariance of the warm-up samples and tunes the scale again.
@@ -512,7 +534,7 @@ def sample_posterior(predict, problem, theta_map, cov, seed, num_samples):
     # which the warm-up then adapts to the actual posterior.
     start = perf_counter()
     chain, acceptance = random_walk_metropolis(
-        lambda theta: problem.objective(theta, predict(theta)[0]),
+        partial(problem.trial_objective, predict),
         theta_map, 2.38**2 / len(PARAMETERS) * cov, num_samples, seed, num_adapt=MCMC_ADAPT,
     )
     return chain, acceptance, perf_counter() - start

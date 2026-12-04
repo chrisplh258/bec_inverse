@@ -29,7 +29,8 @@ uncertainty honestly.
 ### 1. Harmonic trap: verification (`inverse_harmonic.py`)
 
 The trap is $V(x) = \omega^2 x^2 / 2$ and the only unknown is the frequency $\omega$ (true value
-1.1, prior $\mathcal N(1, 0.2^2)$ truncated to $\omega > 0$). The synthetic data come from the
+1.1, prior $\mathcal N(1, 0.2^2)$ truncated to $\omega > 0$ and to condensates that fit in the
+domain). The synthetic data come from the
 same mesh and GP model as the inversion. This is an intentional inverse crime, so that any error
 can be traced to the inversion itself. The run checks:
 
@@ -180,12 +181,18 @@ less than $10^{-13}$. The TF density is $\rho = \max(\mu - V, 0)/g$, with μ fix
 For the harmonic trap μ has a closed form. For the bump it is found exactly on the mesh by sorting
 the nodal potentials.
 
+**Domain.** The interval $(-L, L)$ stands in for the real line, so every GP and TF ground state
+must have decayed well before the walls: within distance 1 of a wall its density must stay below
+$10^{-6}$ times its peak (`WALL_MARGIN`, `WALL_TOL` in `forward.py`). The walls then change the
+readings far less than the noise. If the true condensate does not fit, the run stops with an error.
+
 **Observation model.** The density is blurred with a Gaussian point-spread function (σ = 0.3)
 and integrated over 200 equal pixels. Gaussian noise is added with standard deviation
 $\sigma_e = \eta \max_i y_i^{\text{clean}}$, where η is the noise level.
 
 **Prior and posterior.** The prior is Gaussian with independent components, truncated to the
-admissible set (ω > 0, or A > 0 and w > 0). The negative log-posterior is
+admissible set: ω > 0, or A > 0 and w > 0, and a condensate that fits in the domain. Gauss–Newton
+steps and MCMC proposals outside this set are rejected. The negative log-posterior is
 $\Phi(\theta) = \tfrac12 \lVert (G(\theta) - y)/\sigma_e \rVert^2 + \tfrac12 \lVert (\theta - \theta_0)/\sigma_{\text{prior}} \rVert^2$.
 
 **Jacobians.** For GP, the derivative of the ground state comes from the linearised stationary

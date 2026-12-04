@@ -1,9 +1,12 @@
-"""Verification experiment: recover the frequency of a harmonic trap with the GPE and Thomas–Fermi models.
+"""Recover the frequency of a harmonic trap with the GPE and Thomas–Fermi models.
 
 The trap is V(x) = omega^2 x^2 / 2 and the only unknown is omega. The synthetic data come from
 the same mesh and GPE forward model as the inversion (an inverse crime, on purpose), so the
 experiment checks the inversion machinery: the sensitivity Jacobian against finite differences,
 the Gauss–Newton MAP estimate, the Laplace approximation and random-walk Metropolis.
+
+The interval [-L, L] stands in for the real line. The run stops with an error if the true condensate
+does not fit in it, and Gauss–Newton steps and MCMC proposals whose condensate does not fit are rejected.
 
 The script prints a summary, saves the numbers to results/harmonic/<case>.npz and draws the
 figures into figures/harmonic/<case>/ with plot_harmonic.py.
@@ -25,14 +28,15 @@ from dolfinx.fem.petsc import assemble_matrix, assemble_vector
 from petsc4py import PETSc
 
 from diagnostics import effective_sample_size
-from forward import boundary_conditions, energy, make_space, observe_density, solve_gpe
+from forward import (CondensateTooLarge, boundary_conditions, check_fits_domain, energy, make_space,
+                     observe_density, solve_gpe)
 from plot_harmonic import plot_case
 
 
 ##########################################################   Experiment parameters  #########################################################
 
-L = 15.0
-OMEGA_TRUE = 1.1
+L = 15.0 # The inversion mesh  [-L, L] 
+OMEGA_TRUE = 1.1 # true trap frequency for the synthetic data
 
 # The mesh spacing should divide the interval length 2 * L. Data and inversion share this mesh.
 H = 0.01
@@ -74,6 +78,7 @@ def harmonic_trap(x, omega):
 def generate_data(V, case):
     """Return the pixel centres, the clean and noisy readings, and the noise standard deviation."""
     # Inverse crime: the clean readings are the GPE prediction of the inversion at the true omega.
+    # The solve raises CondensateTooLarge if the true condensate does not fit in the domain.
     _, rho, _ = harmonic_gpe(V, case, OMEGA_TRUE)
     X, clean, _ = observe_density(rho, h=H, sigma=case.sigma, m=NUM_PIXELS, sigma_e=0.0)
 
@@ -98,9 +103,9 @@ def clean_pixels(rho, case):
     return prediction
 
 
-def harmonic_gpe(V, case, omega, initial=None):
+def harmonic_gpe(V, case, omega):
     """Return the normalised ground state, its density and chemical potential for a given trapping potential."""
-    return solve_gpe(V, lambda x: harmonic_trap(x, omega), g=case.g, tol=1e-13, initial=initial)
+    return solve_gpe(V, lambda x: harmonic_trap(x, omega), g=case.g, tol=1e-13)
 
 
 def gpe_tangent(V, case, omega, u, mu):
@@ -168,12 +173,14 @@ def gpe_tangent(V, case, omega, u, mu):
 
 
 def gpe_pixel_jacobian(V, case, u, tangent):
+    """Return the Jacobian of the predicted pixel readings with respect to omega."""
     drho = fem.Function(V)
     drho.x.array[:] = 2 * u.x.array * tangent
     return clean_pixels(drho, case)
 
 
 def gpe_prediction(V, case, omega, with_jacobian=False):
+    """Predict the observations from the GPE ground state and return the Jacobian."""
     u, rho, mu = harmonic_gpe(V, case, omega)
     prediction = clean_pixels(rho, case)
     if not with_jacobian:
@@ -183,22 +190,26 @@ def gpe_prediction(V, case, omega, with_jacobian=False):
 
 
 def tf_radius_and_mu(case, omega):
-    """Return the TF radius, clipped at L, and the chemical potential that gives unit mass on it."""
-    radius = min((3 * case.g / (2 * omega**2))**(1 / 3), L)
-    return radius, case.g / (2 * radius) + omega**2 * radius**2 / 6
+    """Return the TF radius and the chemical potential that give unit mass on the real line."""
+    radius = (3 * case.g / (2 * omega**2))**(1 / 3)
+    return radius, 0.5 * omega**2 * radius**2
 
 
 def tf_prediction(V, case, omega, with_jacobian=False):
-    """Predict the observations from the exact harmonic TF density."""
+    """Predict the observations from the exact harmonic TF density.
+
+    Raise CondensateTooLarge if the TF cloud does not fit in the domain.
+    """
     radius, mu = tf_radius_and_mu(case, omega)
     x = V.tabulate_dof_coordinates()[:, 0]
     rho = fem.Function(V)
     rho.x.array[:] = np.maximum(mu - 0.5 * omega**2 * x**2, 0.0) / case.g
+    check_fits_domain(rho)
     prediction = clean_pixels(rho, case)
     if not with_jacobian:
         return prediction, None
 
-    # The same derivative holds when the radius is clipped at L.
+    # mu = omega^2 radius^2 / 2 with radius proportional to omega^(-2/3), so d mu / d omega = 2 mu / (3 omega).
     mu_omega = omega * radius**2 / 3
     drho = fem.Function(V)
     drho.x.array[:] = np.where(rho.x.array > 0, (mu_omega - omega * x**2) / case.g, 0.0)
@@ -234,6 +245,20 @@ def map_objective(omega, prediction, y, sigma_e):
     return 0.5 * (residual @ residual) + prior_penalty(omega)
 
 
+def trial_objective(pixels, omega, y, sigma_e):
+    """Return the objective at a trial omega, or inf when omega is inadmissible.
+
+    omega is inadmissible when it is not positive or when its condensate does not fit in the domain.
+    pixels(omega) returns the predicted readings.
+    """
+    if omega <= 0:
+        return np.inf
+    try:
+        return map_objective(omega, pixels(omega), y, sigma_e)
+    except CondensateTooLarge:
+        return np.inf
+
+
 def gauss_newton_curvature(J):
     """Return the curvature using the Jacobian scaled by the noise std."""
     return J @ J + 1 / OMEGA_PRIOR_STD**2
@@ -245,8 +270,8 @@ def gauss_newton(predict, y, sigma_e, max_iter=20):
     Each iteration solves H step = -gradient. Convergence is tested on the full, undamped step:
     the status is "converged" when |step| sqrt(H) <= GN_TOL, i.e. the step is below GN_TOL
     posterior standard deviations. Otherwise alpha is halved from 1 until omega + alpha step is
-    positive and lowers the objective. If no alpha down to 2^-GN_MAX_HALVINGS does, the status
-    is "line search failed", not converged.
+    admissible (positive, with a condensate that fits in the domain) and lowers the objective.
+    If no alpha down to 2^-GN_MAX_HALVINGS does, the status is "line search failed", not converged.
 
     Return the last iterate, the objective, the number of accepted steps, the status and the history:
     per iteration the objective, the curvature-weighted norm |step| sqrt(H) of the full step and the
@@ -267,7 +292,7 @@ def gauss_newton(predict, y, sigma_e, max_iter=20):
         if step_norm > GN_TOL:
             for damping in 0.5**np.arange(GN_MAX_HALVINGS + 1):
                 trial = omega + damping * step
-                if trial > 0 and map_objective(trial, predict(trial)[0], y, sigma_e) < cost:
+                if trial_objective(lambda w: predict(w)[0], trial, y, sigma_e) < cost:
                     alpha = damping
                     break
         history.append((cost, step_norm, alpha))
@@ -281,7 +306,10 @@ def gauss_newton(predict, y, sigma_e, max_iter=20):
 ##########################################################   Laplace approximation and MCMC  #########################################################
 
 def random_walk_metropolis(objective, omega_start, proposal_std, num_samples, seed):
-    """Sample the positive-frequency posterior, including repeated states."""
+    """Sample the posterior, including repeated states.
+
+    Proposals with an infinite objective, i.e. an inadmissible omega, are always rejected.
+    """
     rng = np.random.default_rng(seed)
     omega = omega_start
     cost = objective(omega)
@@ -303,31 +331,20 @@ def random_walk_metropolis(objective, omega_start, proposal_std, num_samples, se
 
 def posterior(V, case, model, omega_map, y, sigma_e, seed):
     """Return the posterior results, MAP prediction and wall times."""
+    predict = gpe_prediction if model == "GPE" else tf_prediction
     start = perf_counter()
-    if model == "GPE":
-        u_map, rho_map, mu_map = harmonic_gpe(V, case, omega_map)
-        tangent = gpe_tangent(V, case, omega_map, u_map, mu_map)
-        prediction = clean_pixels(rho_map, case)
-        jacobian = gpe_pixel_jacobian(V, case, u_map, tangent)
-        initial = fem.Function(V)
+    prediction, jacobian = predict(V, case, omega_map, with_jacobian=True)
 
-        def predict_pixels(omega):
-            # Warm-start each solve from the tangent-line guess about the MAP state.
-            initial.x.array[:] = u_map.x.array + (omega - omega_map) * tangent
-            _, rho, _ = harmonic_gpe(V, case, omega, initial=initial)
-            return clean_pixels(rho, case)
-    else:
-        prediction, jacobian = tf_prediction(V, case, omega_map, with_jacobian=True)
-
-        def predict_pixels(omega):
-            return tf_prediction(V, case, omega)[0]
+    def predict_pixels(omega):
+        # Every GPE solve starts from the default initial guess, so the prediction depends on omega only.
+        return predict(V, case, omega)[0]
 
     # Evaluate the Gauss–Newton curvature at the MAP estimate.
     laplace_std = 1 / np.sqrt(gauss_newton_curvature(jacobian / sigma_e))
     laplace_s = perf_counter() - start
 
     def objective(omega):
-        return map_objective(omega, predict_pixels(omega), y, sigma_e)
+        return trial_objective(predict_pixels, omega, y, sigma_e)
 
     # The chain starts at the MAP estimate, so it needs no burn-in.
     # In one dimension, the proposal std is 2.38 times the posterior std.

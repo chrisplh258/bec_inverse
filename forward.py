@@ -5,8 +5,9 @@ The ground state of
     -u''/2 + V u + g u^3 = mu u   on (-L, L),   u(-L) = u(L) = 0,   integral of u^2 = 1
 
 is computed with the normalised gradient flow discretised by backward Euler (Bao & Du, 2004)
-on P1 finite elements. The camera blurs the density rho = u^2 with a Gaussian point spread
-function and integrates it over equal pixels.
+on P1 finite elements. The interval stands in for the real line, so solve_gpe raises
+CondensateTooLarge when the ground state reaches the walls. The camera blurs the density
+rho = u^2 with a Gaussian point spread function and integrates it over equal pixels.
 
     python forward.py   # print GP and Thomas–Fermi ground-state quantities of V = x^2 / 2
 """
@@ -38,6 +39,38 @@ def boundary_conditions(V):
     return boundary_dofs, bc
 
 
+##########################################################   Domain check  #########################################################
+
+# The interval stands in for the real line, so the condensate must have decayed well before the walls:
+# within WALL_MARGIN of a wall its density must stay below WALL_TOL times its peak. The walls then change
+# the camera readings far less than the noise, which is at least 1% of the peak reading.
+WALL_MARGIN = 1.0
+WALL_TOL = 1e-6
+
+
+class CondensateTooLarge(ValueError):
+    """The condensate reaches the walls, so the finite domain changes the ground state."""
+
+
+def check_fits_domain(rho, margin=WALL_MARGIN, tol=WALL_TOL):
+    """Raise CondensateTooLarge if the density within margin of a wall exceeds tol times its peak."""
+    V = rho.function_space
+    comm = V.mesh.comm
+    num_owned = V.dofmap.index_map.size_local
+    x = V.tabulate_dof_coordinates()[:num_owned, 0]
+    values = rho.x.array[:num_owned]
+    xmin = comm.allreduce(x.min(initial=np.inf), op=MPI.MIN)
+    xmax = comm.allreduce(x.max(initial=-np.inf), op=MPI.MAX)
+    near_wall = np.minimum(x - xmin, xmax - x) <= margin
+    edge = comm.allreduce(values[near_wall].max(initial=0.0), op=MPI.MAX)
+    peak = comm.allreduce(values.max(initial=0.0), op=MPI.MAX)
+    if edge > tol * peak:
+        raise CondensateTooLarge(
+            f"The condensate does not fit in [{xmin:g}, {xmax:g}]: within {margin:g} of a wall its density "
+            f"reaches {edge / peak:.1e} times its peak, above {tol:g}. Enlarge the domain."
+        )
+
+
 ##########################################################   Helper functions  #########################################################
 
 def integrate(expr, domain):
@@ -65,7 +98,7 @@ def solve_gpe(space, potential, g=100.0, dt=0.1, tol=1.0e-8, initial=None):
 
     potential is a callable V(x) for interpolation. The flow stops when the energy changes by
     less than tol between two steps. Without an initial state it starts from the harmonic-oscillator
-    ground state pi^(-1/4) exp(-x^2 / 2).
+    ground state pi^(-1/4) exp(-x^2 / 2). Raise CondensateTooLarge if the ground state reaches the walls.
     """
     V = space
     domain = V.mesh
@@ -127,6 +160,7 @@ def solve_gpe(space, potential, g=100.0, dt=0.1, tol=1.0e-8, initial=None):
     # Density rho = |u|^2 at the nodes
     rho = fem.Function(V)
     rho.x.array[:] = u.x.array**2
+    check_fits_domain(rho)
     return u, rho, mu
 
 
